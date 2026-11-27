@@ -341,6 +341,11 @@ var tmpl = template.Must(template.New("root").Funcs(map[string]any{
   <table class="list">
     <thead><tr><th>Importer</th><th>Imports</th><th>Setup</th></tr></thead>
     <tbody>
+    <tr>
+      <td><a href="{{$base}}oura">Oura</a></td>
+      <td>Stores original exports without importing records</td>
+      <td class="muted">Upload only</td>
+    </tr>
     {{range .Importers}}
       <tr>
       {{if .TODOIssue}}
@@ -413,7 +418,7 @@ var tmpl = template.Must(template.New("root").Funcs(map[string]any{
 {{end}}
 {{end}}
 
-` + archiveUploadTmpl + fileSourcesTmpl + archiveSourceTmpl + `
+` + archiveUploadTmpl + fileSourcesTmpl + archiveSourceTmpl + ouraUploadTmpl + `
 
 {{define "acctPage"}}
   {{template "pageTop" .}}

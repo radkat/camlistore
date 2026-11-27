@@ -85,6 +85,35 @@ for it at /importer/TYPE/archive-source, which copies the one picked into the
 server as a file, for the importer's page to inspect and import, as it does an
 uploaded one.
 
+Oura export uploads
+-------------------
+
+In the Web UI, open Importers, then Oura. This upload-only page does not need
+an account or API credentials. Oura's "Export & Share Your Oura Data" guide
+describes downloading through Membership Hub, and its "Oura Membership"
+guide identifies CSV as the export format. Perkeep
+accepts a UTF-8 CSV (up to 16 MiB) or ZIP containing files (up to 128 MiB) as an
+opaque export; the allowed ZIP container is not an assertion about Oura's
+export layout. It checks CSV for nonempty UTF-8 text and ZIP for bounded
+container structure, but does not verify Oura provenance, parse CSV records,
+decompress ZIP entries, or validate their contents.
+
+On success, save the displayed file-schema reference. With an authorized
+Perkeep client, use `pk-get --contents <file-reference>` to retrieve the
+original bytes. The file has a generic filename, and there is no account,
+upload history, health-record index, or share created by this page. Retrying
+the same bytes with the same extension gives the same file-schema reference.
+
+Only enable access to this page on a private deployment with appropriate
+owner authentication and secure transport. An `auth: none` configuration
+treats requests to it as owner requests. The page cannot make the main blob
+store private: review who can read blobs and who can access storage, replicas,
+and backups before uploading real health data. Treat the staging directory
+(the OS temporary directory) as sensitive too: one upload at a time is staged
+in a private temporary file, normally removed at the end of the request but
+potentially left on disk after an abrupt server exit. Durable files use the
+usual Perkeep storage and replication policy.
+
 Chronological progress and reconciliation
 ----------------------------------------
 

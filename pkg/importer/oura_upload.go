@@ -19,10 +19,13 @@ package importer
 import (
 	"archive/zip"
 	"bufio"
+	"context"
+	"encoding/csv"
 	"errors"
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -47,6 +50,7 @@ type ouraUploadPage struct {
 	MaxZIPMiB, MaxCSVMiB     int
 	Error                    string
 	Ref                      blob.Ref
+	Preview                  []ouraPreview
 }
 
 func (h *Host) serveOuraUpload(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +80,7 @@ func (h *Host) serveOuraUpload(w http.ResponseWriter, r *http.Request) {
 			status, message = http.StatusTooManyRequests, "An Oura upload is already in progress."
 		default:
 			defer h.ouraUploadMu.Unlock()
-			page.Ref, status, message = h.storeOuraUpload(w, r)
+			page.Ref, status, message = h.storeOuraUpload(w, r, &page.Preview)
 		}
 		if message != "" {
 			page.Error = message
@@ -93,7 +97,7 @@ func (h *Host) serveOuraUpload(w http.ResponseWriter, r *http.Request) {
 
 // storeOuraUpload checks the entire upload before sending bytes to Perkeep.
 // Use a private staging file instead of retaining a large export in memory.
-func (h *Host) storeOuraUpload(w http.ResponseWriter, r *http.Request) (blob.Ref, int, string) {
+func (h *Host) storeOuraUpload(w http.ResponseWriter, r *http.Request, preview *[]ouraPreview) (blob.Ref, int, string) {
 	fail := func(status int, msg string) (blob.Ref, int, string) { return blob.Ref{}, status, msg }
 	badForm := func(err error) (blob.Ref, int, string) {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
@@ -164,7 +168,108 @@ func (h *Host) storeOuraUpload(w http.ResponseWriter, r *http.Request) (blob.Ref
 	if err != nil {
 		return fail(http.StatusInternalServerError, "Could not store the export in Perkeep.")
 	}
+	if ext == ".zip" {
+		*preview = previewOuraZIP(r.Context(), f, n)
+	}
 	return ref, http.StatusOK, ""
+}
+
+type ouraPreview struct {
+	File    string
+	Rows    int
+	Problem string
+}
+
+// previewOuraZIP inspects only known CSVs, without extracting them to disk.
+// Preview failures do not invalidate an already stored original.
+func previewOuraZIP(ctx context.Context, src io.ReaderAt, size int64) []ouraPreview {
+	const maxCSV = 64 << 20
+	z, err := zip.NewReader(src, size)
+	if z == nil || (err != nil && !errors.Is(err, zip.ErrInsecurePath)) {
+		return nil
+	}
+	known := []struct {
+		name, required string
+	}{
+		{"dailysleep.csv", "id;day;score"},
+		{"dailyreadiness.csv", "id;day;score"},
+		{"dailyactivity.csv", "id;day;score;steps;active_calories"},
+		{"heartrate_0.csv", "timestamp;bpm;source;algorithm"},
+	}
+	var previews []ouraPreview
+	for _, spec := range known {
+		var match *zip.File
+		duplicate := false
+		for _, f := range z.File {
+			if path.Base(f.Name) != spec.name || !f.Mode().IsRegular() {
+				continue
+			}
+			duplicate = match != nil
+			match = f
+			if duplicate {
+				break
+			}
+		}
+		if match == nil {
+			continue
+		}
+		p := ouraPreview{File: spec.name}
+		switch {
+		case duplicate:
+			p.Problem = "Multiple files with this name; preview skipped."
+		case match.UncompressedSize64 > maxCSV:
+			p.Problem = "Over the 64 MiB preview limit."
+		default:
+			p.Rows, p.Problem = previewOuraCSV(ctx, match, spec.required, maxCSV)
+		}
+		previews = append(previews, p)
+	}
+	return previews
+}
+
+func previewOuraCSV(ctx context.Context, f *zip.File, required string, max int64) (int, string) {
+	const unreadable = "Could not read this CSV."
+	rc, err := f.Open()
+	if err != nil {
+		return 0, unreadable
+	}
+	defer rc.Close()
+	lr := &io.LimitedReader{R: rc, N: max + 1}
+	br := bufio.NewReader(lr)
+	if bom, _ := br.Peek(3); string(bom) == "\ufeff" {
+		br.Discard(3)
+	}
+	r := csv.NewReader(br)
+	r.Comma = ';'
+	r.ReuseRecord = true
+	header, err := r.Read()
+	if err != nil {
+		return 0, unreadable
+	}
+	seen := make(map[string]bool, len(header))
+	for _, col := range header {
+		if seen[col] {
+			return 0, "Duplicate column name."
+		}
+		seen[col] = true
+	}
+	for _, col := range strings.Split(required, ";") {
+		if !seen[col] {
+			return 0, "Expected columns not found."
+		}
+	}
+	for rows := 0; ctx.Err() == nil; rows++ {
+		_, err := r.Read()
+		switch {
+		case lr.N == 0:
+			return 0, "Over the 64 MiB preview limit."
+		case err == io.EOF:
+			return rows, ""
+		case err != nil:
+			return 0, unreadable
+		}
+	}
+	return 0, "Preview canceled."
 }
 
 // ouraValidZIP validates the bounded ZIP directory and local header locations
@@ -214,15 +319,19 @@ const ouraUploadTmpl = `
   <h1>{{.Title}}</h1>
   <section class="card">
     <h2>Upload an export</h2>
-    <p>Download your data in the Oura Membership Hub, then select a UTF-8 CSV (up to {{.MaxCSVMiB}} MiB) or ZIP (up to {{.MaxZIPMiB}} MiB). Perkeep stores the original bytes; it does not extract or import any records.</p>
+    <p>Select a UTF-8 CSV (up to {{.MaxCSVMiB}} MiB) or ZIP (up to {{.MaxZIPMiB}} MiB). Perkeep stores the original bytes. For selected CSVs in ZIP files, it also previews row counts without importing health records.</p>
     <p>Oura exports can contain sensitive health information. Only upload to a private Perkeep instance whose storage, backups, and replicas you trust.</p>
     {{if not .Secure}}<p class="warning">This connection is not HTTPS or marked as Tailscale. Do not upload a real export over an insecure connection.</p>{{end}}
     {{if .Error}}<p role="alert" class="warning">{{.Error}}</p>{{end}}
     {{if .Ref.Valid}}
       <div role="status">
-        <p><strong>Uploaded, not imported.</strong> The original bytes were stored in Perkeep. No health records were parsed.</p>
+        <p><strong>Uploaded, not imported.</strong> The original bytes were stored in Perkeep. No health records were indexed.</p>
         <p>Save this file reference to retrieve the original later. This page does not keep a list of uploads.</p>
         <p>File reference: <code>{{.Ref}}</code></p>
+        {{if .Preview}}
+          <h3>Export preview</h3>
+          <ul>{{range .Preview}}<li>{{.File}}: {{if .Problem}}{{.Problem}}{{else}}{{.Rows}} CSV data rows{{end}}</li>{{end}}</ul>
+        {{end}}
       </div>
     {{end}}
     <form method="post" action="{{.Action}}" enctype="multipart/form-data">

@@ -95,8 +95,11 @@ guide identifies CSV as the export format. Perkeep
 accepts a UTF-8 CSV (up to 16 MiB) or ZIP containing files (up to 128 MiB) as an
 opaque export; the allowed ZIP container is not an assertion about Oura's
 export layout. It checks CSV for nonempty UTF-8 text and ZIP for bounded
-container structure, but does not verify Oura provenance, parse CSV records,
-decompress ZIP entries, or validate their contents.
+container structure, but does not verify Oura provenance. After storing a ZIP,
+the receipt previews row counts from recognized semicolon-delimited CSVs for
+daily sleep, readiness, activity, and ring heart rate. Only matching entries
+are decompressed, each bounded to 64 MiB. Counts check CSV structure and the
+required column names, not the validity of the health values or unique days.
 
 On success, save the displayed file-schema reference. With an authorized
 Perkeep client, use `pk-get --contents <file-reference>` to retrieve the

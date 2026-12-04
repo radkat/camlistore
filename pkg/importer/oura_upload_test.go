@@ -257,3 +257,41 @@ func TestOuraUploadRejectsInvalidInputsBeforeStorage(t *testing.T) {
 		t.Errorf("temporary directory was not empty after rejected uploads: %v, %v", entries, err)
 	}
 }
+
+func TestOuraZIPPreview(t *testing.T) {
+	_, _, handler := ouraTestHost(t)
+	var b bytes.Buffer
+	z := zip.NewWriter(&b)
+	for name, data := range map[string]string{
+		"App Data/dailysleep.csv":     "\ufeffid;contributors;day;score;timestamp\r\ns1;\"multi;\nline\";2026-01-01;75;synthetic\r\n",
+		"App Data/dailyreadiness.csv": "id;day;wrong\nr1;2026-01-01;0\n",
+		"App Data/dailyactivity.csv":  "id;day;score;steps;active_calories\na1;2026-01-01;90;2000;100\n",
+		"App Data/heartrate_0.csv":    "timestamp;bpm;source;algorithm\nt1;70;fake;test\nt2;72;fake;test\n",
+		"other/heartrate_0.csv":       "duplicate",
+		"rawlocation.csv":             "do not show this",
+	} {
+		f, err := z.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(f, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, ouraRequest(t, "synthetic.zip", b.Bytes(), false, false))
+	body := w.Body.String()
+	for _, want := range []string{"Uploaded, not imported.", "dailysleep.csv: 1 CSV data rows", "dailyactivity.csv: 1 CSV data rows", "dailyreadiness.csv: Expected columns not found.", "heartrate_0.csv: Multiple files with this name"} {
+		if w.Code != http.StatusOK || !strings.Contains(body, want) {
+			t.Errorf("missing %q in response (%d): %s", want, w.Code, body)
+		}
+	}
+	for _, unwanted := range []string{"rawlocation.csv", "2026-01-01", "multi;"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("preview leaked %q", unwanted)
+		}
+	}
+}
